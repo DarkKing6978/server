@@ -12,8 +12,11 @@ services:
         value: production
       - key: API_BASE_URL
         value: https://slidemath.page.gd/api
+      # Server-to-server ключ (має збігатися з server_api_key у
+      # api/config.secret.php). sync: false — значення задається ЛИШЕ у
+      # дашборді Render і не потрапляє у репозиторій.
       - key: SERVER_API_KEY
-        value: slidemath_ws_server_2026
+        sync: false
       # AI (Gemini): ключ задається в дашборді Render (sync: false — не у репозиторії)
       - key: GEMINI_API_KEY
         sync: false
