@@ -1509,6 +1509,7 @@ async function getSessionState(sessionId, full = false) {
       paused: res.paused,
       started: res.started,
       allowReview: res.allowReview,
+      antiCheat: res.antiCheat,
       nmtMode: res.nmtMode,
       verificationCode: res.verificationCode,
       verificationCodes: res.verificationCodes,
