@@ -1858,6 +1858,23 @@ const handlers = {
     }
   },
 
+  async removeParticipant(ws, msg) {
+    const { sessionId, participantId, cid } = msg;
+    try {
+      const res = await apiCall('save.php', 'PATCH', {
+        op: 'deleteParticipant', sessionId, participantId,
+      });
+      sendTo(ws, 'participant.removed', { ok: !!res?.ok, participantId, error: res?.error }, cid);
+      if (res?.ok) {
+        // Мітку removed підхоплять клієнти (вчитель оновить панель, учень вийде).
+        broadcastEvent(sessionId, 'participant.updated', { participantId, removed: true });
+      }
+    } catch (e) {
+      console.error('[WS] removeParticipant error:', e.message);
+      sendTo(ws, 'participant.removed', { ok: false, error: e.message }, cid);
+    }
+  },
+
   async fetchSessionByCode(ws, msg) {
     const { code, cid } = msg;
     try {
