@@ -9,6 +9,46 @@ const WebSocket = require('ws');
 const http = require('http');
 const crypto = require('crypto');
 
+// ── Email via SMTP (nodemailer) ──────────────────────────────────────────────
+// На Render PHP mail() недоступний — надсилаємо через SMTP-сервер.
+// Env: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_SECURE, SMTP_FROM
+let nodemailer = null;
+try { nodemailer = require('nodemailer'); } catch (e) { /* nodemailer не встановлено */ }
+
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+const SMTP_SECURE = /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || '');
+const SMTP_FROM = process.env.SMTP_FROM || SMTP_USER || 'noreply@localhost';
+const SMTP_RELAY_KEY = process.env.SMTP_RELAY_KEY || process.env.SERVER_API_KEY || '';
+
+let _mailTransport = null;
+function getMailTransport() {
+  if (_mailTransport) return _mailTransport;
+  if (!nodemailer || !SMTP_HOST) return null;
+  _mailTransport = nodemailer.createTransport({
+    host: SMTP_HOST,
+    port: SMTP_PORT,
+    secure: SMTP_SECURE, // true для 465, false для STARTTLS 587
+    auth: SMTP_USER ? { user: SMTP_USER, pass: SMTP_PASS } : undefined,
+  });
+  return _mailTransport;
+}
+
+async function sendEmail({ to, subject, html, text, from }) {
+  const transport = getMailTransport();
+  if (!transport) throw new Error('SMTP not configured');
+  const info = await transport.sendMail({
+    from: from || SMTP_FROM,
+    to,
+    subject,
+    html,
+    text: text || undefined,
+  });
+  return { ok: true, messageId: info.messageId };
+}
+
 const PORT = process.env.PORT || process.env.WS_PORT || 8080;
 const API_BASE_URL = process.env.API_BASE_URL || '';
 const SERVER_API_KEY = process.env.SERVER_API_KEY || '';
@@ -1415,6 +1455,46 @@ const server = http.createServer((req, res) => {
       apiBase: API_BASE_URL ? '(configured)' : '(not set)',
       ai: GEMINI_API_KEY ? GEMINI_MODEL : '(not configured)',
     }));
+    return;
+  }
+
+  if (url.pathname === '/send-email') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+      return;
+    }
+    // Авторизація: серверний ключ
+    if (SMTP_RELAY_KEY && req.headers['x-sm-server-key'] !== SMTP_RELAY_KEY && req.headers['x-sm-key'] !== SMTP_RELAY_KEY) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+      return;
+    }
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 1e6) req.destroy(); });
+    req.on('end', async () => {
+      try {
+        const data = JSON.parse(body || '{}');
+        if (!data.to || !data.subject) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Missing to/subject' }));
+          return;
+        }
+        const result = await sendEmail({
+          to: data.to,
+          subject: data.subject,
+          html: data.html || '',
+          text: data.text || '',
+          from: data.from || '',
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(result));
+      } catch (e) {
+        console.error('[email] send failed:', e.message);
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    });
     return;
   }
 
