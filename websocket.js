@@ -145,6 +145,7 @@ const AI_ACTIONS = new Set([
   'generate_questions',   // лише питання (в редактор тесту)
   'generate_full_test',   // повний тест (з налаштуваннями)
   'generate_explanations',// пояснення до питань
+  'generate_variants',    // альтернативні варіанти до наявних питань
   'generate_slides',      // слайди для редактора уроку
   'grade_answer',         // перевірка відкритої відповіді (пропозиція)
 ]);
@@ -787,6 +788,69 @@ function aiBuildQuestionsRequest(p, { fullTest }) {
   };
 }
 
+/**
+ * Варіанти до наявних питань: один AI-виклик на весь список.
+ * params: { questions:[{id,type,prompt,correctAnswer?,options?}], count, withExplanations }
+ */
+function aiBuildVariantsRequest(p) {
+  const list = (Array.isArray(p.questions) ? p.questions : [])
+    .filter(q => q && typeof q === 'object')
+    .slice(0, AI_MAX_QUESTIONS);
+  if (!list.length) throw Object.assign(new Error('Порожній список питань'), { code: 400 });
+
+  const count = aiInt(p.count, 1, 5, 2);
+  const withExplanations = p.withExplanations !== false;
+  const language = aiStr(p.language, 40) || 'українська';
+  const types = Array.from(new Set(aiStrList(list.map(q => q.type), 6, 20)))
+    .filter(t => AI_QUESTION_SCHEMA.properties.type.enum.includes(t));
+
+  const lines = list.map((q, i) => {
+    const parts = [
+      `${i + 1}) questionId="${aiStr(q.id, 60) || ('q' + (i + 1))}"`,
+      `type=${aiStr(q.type, 20)}`,
+      `умова: ${aiStr(q.prompt, 2000)}`,
+    ];
+    if (q.correctAnswer) parts.push(`правильна відповідь: ${aiStr(q.correctAnswer, 1000)}`);
+    if (Array.isArray(q.options) && q.options.length) {
+      parts.push(`варіанти: ${q.options.map(o => aiStr(o, 300)).join(' | ')}`);
+    }
+    return parts.join('; ');
+  });
+
+  const msg =
+    `Для кожного завдання зі списку створи ${count} АЛЬТЕРНАТИВНИХ варіантів того самого завдання.\n` +
+    `Вимоги до кожного варіанта: той самий тип питання, та сама тема й складність; інші числові дані, ` +
+    `опції та правильна відповідь; умова не має бути дослівною копією базової.\n` +
+    `Кожен варіант — ПОВНЕ окреме питання з усіма обов'язковими полями свого типу та коректною правильною відповіддю.\n` +
+    `Мова: ${language}. Математичні формули — LaTeX: \\( ... \\).\n` +
+    (withExplanations ? `Додай коротке "explanation" (1-2 речення, чому відповідь правильна).\n` : '') +
+    `Поверни ОДИН JSON {"variants": [...]}: кожен елемент містить "questionId" (id базового завдання) ` +
+    `і поля питання (type, prompt, options/correctIndexes або acceptedAnswers тощо).\n\n` +
+    `Завдання:\n${lines.join('\n')}`;
+
+  const base = aiBuildQuestionsSchema({ types, fullTest: false, withExplanations, withModelAnswers: true });
+  const item = base.properties.questions.items;
+  const variantItem = {
+    type: 'OBJECT',
+    properties: { questionId: { type: 'STRING' }, ...item.properties },
+    required: ['questionId', ...item.required],
+  };
+
+  return {
+    systemInstruction: AI_SYSTEM_INSTRUCTION,
+    userMessage: msg,
+    schema: {
+      type: 'OBJECT',
+      properties: { variants: { type: 'ARRAY', items: variantItem } },
+      required: ['variants'],
+    },
+    meta: {
+      count, variantCount: count, withExplanations, withModelAnswers: true, types,
+      source: list.map(q => ({ id: aiStr(q.id, 60), type: aiStr(q.type, 20) })),
+    },
+  };
+}
+
 function aiBuildExplanationsRequest(p) {
   const list = Array.isArray(p.questions) ? p.questions.slice(0, AI_MAX_QUESTIONS) : [];
   if (!list.length) throw Object.assign(new Error('Порожній список питань'), { code: 400 });
@@ -999,6 +1063,37 @@ function aiValidateQuestions(result, meta) {
   return { questions, rawCount: raw.length, rejected };
 }
 
+/**
+ * Валідація варіантів: кожен елемент перевіряємо тією ж логікою, що й питання,
+ * групуємо за questionId і обмежуємо кількістю на завдання.
+ */
+function aiValidateVariants(result, meta) {
+  const raw = (result && Array.isArray(result.variants)) ? result.variants : [];
+  const source = (meta && Array.isArray(meta.source)) ? meta.source : [];
+  const perQuestion = Math.max(1, (meta && meta.variantCount) || 1);
+  const allowedTypes = AI_QUESTION_SCHEMA.properties.type.enum;
+  const buckets = {};
+  const variants = [];
+
+  raw.forEach((v) => {
+    if (!v || typeof v !== 'object') return;
+    const qid = aiStr(v.questionId, 60);
+    if (!qid) return;
+    const check = aiValidateQuestions({ questions: [v] }, { ...(meta || {}), count: 1 });
+    if (!check.questions.length) return;
+    const q = check.questions[0];
+    const srcType = source.find(x => x.id === qid)?.type;
+    // Варіант має бути того самого типу, що й базове завдання.
+    if (srcType && allowedTypes.includes(srcType) && q.type !== srcType) return;
+    const bucket = buckets[qid] = buckets[qid] || [];
+    if (bucket.length >= perQuestion) return;
+    bucket.push(q);
+    variants.push({ questionId: qid, ...q });
+  });
+
+  return { variants };
+}
+
 // Причини відсіву питань — українською для повідомлення в UI.
 const AI_REJECT_REASON_UA = {
   not_object: 'необ’єкт',
@@ -1102,6 +1197,7 @@ async function handleAiRequest(req, res) {
     const params = payload.params || {};
     if (action === 'generate_questions') request = aiBuildQuestionsRequest(params, { fullTest: false });
     else if (action === 'generate_full_test') request = aiBuildQuestionsRequest(params, { fullTest: true });
+    else if (action === 'generate_variants') request = aiBuildVariantsRequest(params);
     else if (action === 'generate_explanations') request = aiBuildExplanationsRequest(params);
     else if (action === 'generate_slides') request = aiBuildSlidesRequest(params);
     else if (action === 'grade_answer') request = aiBuildGradeRequest(params);
@@ -1230,6 +1326,12 @@ async function handleAiRequest(req, res) {
         topics: aiStrList(parsed.topics, 6, 60),
         questions: v.questions,
       };
+    } else if (action === 'generate_variants') {
+      const v = aiValidateVariants(parsed, request.meta);
+      if (!v.variants.length) {
+        throw Object.assign(new Error('AI не повернув валідних варіантів. Спробуйте ще раз.'), { code: 502 });
+      }
+      result = v;
     } else if (action === 'generate_explanations') {
       const list = Array.isArray(parsed.explanations) ? parsed.explanations : [];
       result = {
