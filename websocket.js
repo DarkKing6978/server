@@ -9,46 +9,6 @@ const WebSocket = require('ws');
 const http = require('http');
 const crypto = require('crypto');
 
-// ── Email via SMTP (nodemailer) ──────────────────────────────────────────────
-// На Render PHP mail() недоступний — надсилаємо через SMTP-сервер.
-// Env: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_SECURE, SMTP_FROM
-let nodemailer = null;
-try { nodemailer = require('nodemailer'); } catch (e) { /* nodemailer не встановлено */ }
-
-const SMTP_HOST = process.env.SMTP_HOST || '';
-const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
-const SMTP_USER = process.env.SMTP_USER || '';
-const SMTP_PASS = process.env.SMTP_PASS || '';
-const SMTP_SECURE = /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || '');
-const SMTP_FROM = process.env.SMTP_FROM || SMTP_USER || 'noreply@localhost';
-const SMTP_RELAY_KEY = process.env.SMTP_RELAY_KEY || process.env.SERVER_API_KEY || '';
-
-let _mailTransport = null;
-function getMailTransport() {
-  if (_mailTransport) return _mailTransport;
-  if (!nodemailer || !SMTP_HOST) return null;
-  _mailTransport = nodemailer.createTransport({
-    host: SMTP_HOST,
-    port: SMTP_PORT,
-    secure: SMTP_SECURE, // true для 465, false для STARTTLS 587
-    auth: SMTP_USER ? { user: SMTP_USER, pass: SMTP_PASS } : undefined,
-  });
-  return _mailTransport;
-}
-
-async function sendEmail({ to, subject, html, text, from }) {
-  const transport = getMailTransport();
-  if (!transport) throw new Error('SMTP not configured');
-  const info = await transport.sendMail({
-    from: from || SMTP_FROM,
-    to,
-    subject,
-    html,
-    text: text || undefined,
-  });
-  return { ok: true, messageId: info.messageId };
-}
-
 const PORT = process.env.PORT || process.env.WS_PORT || 8080;
 const API_BASE_URL = process.env.API_BASE_URL || '';
 const SERVER_API_KEY = process.env.SERVER_API_KEY || '';
@@ -1458,46 +1418,6 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (url.pathname === '/send-email') {
-    if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
-      return;
-    }
-    // Авторизація: серверний ключ
-    if (SMTP_RELAY_KEY && req.headers['x-sm-server-key'] !== SMTP_RELAY_KEY && req.headers['x-sm-key'] !== SMTP_RELAY_KEY) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
-      return;
-    }
-    let body = '';
-    req.on('data', c => { body += c; if (body.length > 1e6) req.destroy(); });
-    req.on('end', async () => {
-      try {
-        const data = JSON.parse(body || '{}');
-        if (!data.to || !data.subject) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Missing to/subject' }));
-          return;
-        }
-        const result = await sendEmail({
-          to: data.to,
-          subject: data.subject,
-          html: data.html || '',
-          text: data.text || '',
-          from: data.from || '',
-        });
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(result));
-      } catch (e) {
-        console.error('[email] send failed:', e.message);
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: e.message }));
-      }
-    });
-    return;
-  }
-
   if (url.pathname === '/ai') {
     if (req.method !== 'POST') {
       res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1763,33 +1683,35 @@ const handlers = {
   async recordTabSwitch(ws, msg) {
     const { sessionId, participantId, cid } = msg;
     try {
-      // Read current state via participant-check (lightweight)
-      const check = await apiCall(`participant-check.php?participantId=${encodeURIComponent(participantId)}`);
+      // Lightweight participant state (finished/paused/disqualified/tab_switches).
+      const check = await apiCall(`participant-check.php?participantId=${encodeURIComponent(participantId)}&sessionId=${encodeURIComponent(sessionId || '')}`);
       if (!check || !check.ok) {
         sendTo(ws, 'tabSwitchRecorded', { ok: false, error: 'participant_not_found' }, cid);
         return;
       }
 
-      // Read tab_switches count — need a dedicated field from participant-check
-      // Since participant-check doesn't return tabSwitches, we use a workaround:
-      // increment via patchParticipant with a special field
-      // Actually, let's add tab_switches to the participant-check endpoint response
-      // For now, read full participant via session-state
-      // Simplest: send a patch with incremented count. PHP will handle it.
-
-      // We need the current tab_switches count. Use session-state light to get it.
-      // But session-state light doesn't include tabSwitches. Let me add it.
-      // For now: read from participant-check and extend it.
-
-      // Actually, the cleanest approach: just use patchParticipant with integrity
-      // and let PHP handle the increment. But PHP's rel_patch_participant does SET, not +=.
-
-      // So we need: read current count → increment → write.
-      // The participant-check endpoint needs to return tab_switches.
-      // Let me add that to participant-check.php
-      const tabSwitches = check.tabSwitches || 0;
-      const newCount = tabSwitches + 1;
-      const disqualified = newCount > 2;
+      // Ліміт задається тестом (кількість ДОЗВОЛЕНИХ попереджень). Сервер
+      // бере його з налаштувань тесту (participant-check); клієнтське
+      // значення — лише резерв, якщо налаштування недоступні.
+      const rawMax = (check.maxTabSwitches !== undefined && check.maxTabSwitches !== null)
+        ? check.maxTabSwitches
+        : msg.maxTabSwitches;
+      const max = (rawMax === undefined || rawMax === null || rawMax === '')
+        ? 2
+        : Math.max(0, Number(rawMax) || 0);
+      const dbCount = Number(check.tabSwitches) || 0;
+      const clientCount = Number(msg.count) || 0;
+      if (check.disqualified) {
+        // Уже дискваліфікований — не накручуємо лічильник далі.
+        sendTo(ws, 'tabSwitchRecorded', {
+          ok: true, participantId, tabSwitches: dbCount, max, remaining: 0, disqualified: true,
+        }, cid);
+        return;
+      }
+      // Не втрачаємо інкремент, якщо клієнт встиг піти вперед (або назад).
+      const newCount = Math.max(dbCount + 1, clientCount);
+      const disqualified = newCount > max;
+      const remaining = Math.max(0, max - newCount);
 
       const res = await apiCall('save.php', 'PATCH', {
         op: 'patchParticipant',
@@ -1800,12 +1722,16 @@ const handlers = {
           ...(disqualified ? { finished: true } : {}),
         },
       });
+      if (!res || res.ok === false) {
+        sendTo(ws, 'tabSwitchRecorded', { ok: false, error: res?.error || 'patch_failed' }, cid);
+        return;
+      }
 
       sendTo(ws, 'tabSwitchRecorded', {
-        ok: true, participantId, tabSwitches: newCount, disqualified,
+        ok: true, participantId, tabSwitches: newCount, max, remaining, disqualified,
       }, cid);
       broadcastEvent(sessionId, 'integrity.violation', {
-        participantId, tabSwitches: newCount, disqualified,
+        participantId, tabSwitches: newCount, max, remaining, disqualified,
       });
     } catch (e) {
       console.error('[WS] recordTabSwitch error:', e.message);
